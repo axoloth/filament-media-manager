@@ -2,6 +2,23 @@
 
 All notable changes to `filament-media-manager` will be documented in this file.
 
+## Unreleased
+
+### Added
+- Configurable MediaBrowser implementations.
+- Configurable file and folder identifier resolvers.
+- Configurable file and folder query scopes for grouped reads and scoped conversion regeneration.
+- Support for integer, numeric-string, and UUID file and folder keys.
+
+### Security
+- Strict identifier validation before picker persistence and media mutations.
+- Complete authorization prevalidation before grouped move and delete mutations.
+- Rich Editor and Infolist states are re-resolved before rendering or insertion.
+
+### Changed
+- Panel-specific browser classes are rendered directly while the historical `media-browser` alias remains bound to the default browser.
+- SQL transactions protect database writes during deletion, but do not claim rollback guarantees for files already removed from storage.
+
 ## v0.14.1 - 2026-07-11
 
 ### Fixed

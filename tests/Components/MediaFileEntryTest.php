@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Storage;
 use Livewire\Component;
 use Slimani\MediaManager\Infolists\Components\MediaFileEntry;
+use Slimani\MediaManager\MediaManagerPlugin;
 use Slimani\MediaManager\Models\File;
 use Slimani\MediaManager\Tests\TestCase;
 
@@ -16,6 +17,9 @@ uses(TestCase::class);
 
 beforeEach(function () {
     Storage::fake('public');
+    /** @var MediaManagerPlugin $plugin */
+    $plugin = filament('media-manager');
+    $plugin->resolveFileUsing(null)->scopeFileQueryUsing(null);
 });
 
 it('can render an image file thumbnail', function () {
@@ -153,4 +157,41 @@ it('can handle Collection of File models in state', function () {
     expect($html)
         ->toContain('file1.jpg')
         ->toContain('file2.jpg');
+});
+
+it('revalidates model states and does not render a refused model', function () {
+    $file = File::create(['name' => 'secret-file.jpg', 'mime_type' => 'image/jpeg', 'size' => 1024, 'extension' => 'jpg']);
+    $file->addMediaFromString('fake')->toMediaCollection('default');
+    /** @var MediaManagerPlugin $plugin */
+    $plugin = filament('media-manager');
+    $plugin->resolveFileUsing(fn () => null);
+    $dummyLivewire = new class extends Component implements HasSchemas
+    {
+        use InteractsWithSchemas;
+    };
+    $component = MediaFileEntry::make('file')
+        ->container(Schema::make($dummyLivewire)->record($file))
+        ->state($file);
+
+    expect(Blade::render($component->toHtml()))->not->toContain('secret-file.jpg');
+});
+
+it('renders only validated records from a partially refused collection', function () {
+    $allowed = File::create(['name' => 'allowed-file.jpg', 'mime_type' => 'image/jpeg', 'size' => 1024, 'extension' => 'jpg']);
+    $refused = File::create(['name' => 'refused-file.jpg', 'mime_type' => 'image/jpeg', 'size' => 1024, 'extension' => 'jpg']);
+    $allowed->addMediaFromString('allowed')->toMediaCollection('default');
+    $refused->addMediaFromString('refused')->toMediaCollection('default');
+    /** @var MediaManagerPlugin $plugin */
+    $plugin = filament('media-manager');
+    $plugin->resolveFileUsing(fn (string $modelClass, int|string $id) => (string) $id === (string) $allowed->id ? $modelClass::query()->find($id) : null);
+    $dummyLivewire = new class extends Component implements HasSchemas
+    {
+        use InteractsWithSchemas;
+    };
+    $component = MediaFileEntry::make('files')
+        ->container(Schema::make($dummyLivewire)->record($allowed))
+        ->state(collect([$allowed, $refused]));
+    $html = Blade::render($component->toHtml());
+
+    expect($html)->toContain('allowed-file.jpg')->not->toContain('refused-file.jpg');
 });

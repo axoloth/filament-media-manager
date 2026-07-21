@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Storage;
 use Livewire\Component;
 use Slimani\MediaManager\Infolists\Components\MediaImageEntry;
+use Slimani\MediaManager\MediaManagerPlugin;
 use Slimani\MediaManager\Models\File;
 use Slimani\MediaManager\Tests\TestCase;
 
@@ -16,6 +17,9 @@ uses(TestCase::class);
 
 beforeEach(function () {
     Storage::fake('public');
+    /** @var MediaManagerPlugin $plugin */
+    $plugin = filament('media-manager');
+    $plugin->resolveFileUsing(null)->scopeFileQueryUsing(null);
 });
 
 it('can render an image file', function () {
@@ -115,4 +119,21 @@ it('can handle Collection in state by taking the first item', function () {
     $html = Blade::render($component->toHtml());
 
     expect($html)->toContain('fi-in-image');
+});
+
+it('does not render a refused hydrated model', function () {
+    $file = File::create(['name' => 'secret.jpg', 'mime_type' => 'image/jpeg', 'size' => 1024, 'extension' => 'jpg']);
+    $file->addMediaFromString('fake')->toMediaCollection('default');
+    /** @var MediaManagerPlugin $plugin */
+    $plugin = filament('media-manager');
+    $plugin->resolveFileUsing(fn () => null);
+    $dummyLivewire = new class extends Component implements HasSchemas
+    {
+        use InteractsWithSchemas;
+    };
+    $component = MediaImageEntry::make('file')
+        ->container(Schema::make($dummyLivewire)->record($file))
+        ->state($file);
+
+    expect(Blade::render($component->toHtml()))->not->toContain('<img');
 });

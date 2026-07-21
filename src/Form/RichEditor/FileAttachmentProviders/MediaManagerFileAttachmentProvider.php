@@ -49,8 +49,7 @@ class MediaManagerFileAttachmentProvider implements FileAttachmentProvider
     {
         /** @var MediaManagerPlugin $plugin */
         $plugin = filament('media-manager');
-        $fileModel = $plugin->getFileModel();
-        $fileRecord = $fileModel::find($file);
+        $fileRecord = is_int($file) || is_string($file) ? $plugin->resolveFile($file) : null;
 
         if (! $fileRecord) {
             return null;
@@ -72,11 +71,11 @@ class MediaManagerFileAttachmentProvider implements FileAttachmentProvider
                 /** @var MediaManagerPlugin $plugin */
                 $plugin = filament('media-manager');
                 $folderModel = $plugin->getFolderModel();
-                $folder = $folderModel::firstOrCreate([
+                $folder = $plugin->scopeFolderQuery($folderModel::query())->firstOrCreate([
                     'name' => $segment,
                     'parent_id' => $parentId,
                 ]);
-                $parentId = $folder->id;
+                $parentId = $folder->getKey();
             }
             $folderId = $parentId;
         }
@@ -103,7 +102,7 @@ class MediaManagerFileAttachmentProvider implements FileAttachmentProvider
             'height' => $media->getCustomProperty('height'),
         ]);
 
-        return (string) $fileModel->id;
+        return (string) $fileModel->getKey();
     }
 
     public function cleanUpFileAttachments(array $exceptIds): void

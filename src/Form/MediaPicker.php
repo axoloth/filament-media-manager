@@ -5,6 +5,7 @@ namespace Slimani\MediaManager\Form;
 use Filament\Actions\Action;
 use Filament\Forms\Components\FileUpload;
 use Filament\Forms\Components\Hidden;
+use Filament\Notifications\Notification;
 use Filament\Schemas\Components\Livewire;
 use Filament\Support\Icons\Heroicon;
 use Illuminate\Database\Eloquent\Collection;
@@ -14,8 +15,9 @@ use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Arr;
+use Illuminate\Validation\ValidationException;
 use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
-use Slimani\MediaManager\Livewire\MediaBrowser;
+use Slimani\MediaManager\Exceptions\UnresolvableMediaSelection;
 use Slimani\MediaManager\MediaManagerPlugin;
 use Slimani\MediaManager\Models\File;
 
@@ -111,6 +113,51 @@ class MediaPicker extends FileUpload
         return array_map('strval', array_filter(Arr::wrap($state), fn ($val) => is_string($val) || is_numeric($val) || (is_object($val) && method_exists($val, '__toString'))));
     }
 
+    /**
+     * Resolve picker state strictly and return only validated file models.
+     *
+     * @return Collection<int, File>
+     */
+    protected function getResolvedFilesFromState(mixed $state): Collection
+    {
+        $values = Arr::wrap($state);
+        $identifiers = $this->getIdentifiersFromState($state);
+
+        if (count($values) !== count($identifiers)) {
+            throw new UnresolvableMediaSelection('One or more selected media files are unavailable.');
+        }
+
+        /** @var MediaManagerPlugin $plugin */
+        $plugin = filament('media-manager');
+
+        return $plugin->resolveFilesOrFail($identifiers);
+    }
+
+    /**
+     * Resolve picker state strictly and return only validated model keys.
+     */
+    protected function getResolvedIdentifiersFromState(mixed $state): array
+    {
+        return $this->getResolvedFilesFromState($state)
+            ->map(fn (Model $file): int|string => $file->getKey())
+            ->all();
+    }
+
+    protected function notifyUnavailableSelection(): void
+    {
+        Notification::make()
+            ->danger()
+            ->title(__('media-manager::media-manager.messages.selection_unavailable'))
+            ->send();
+    }
+
+    protected function unavailableSelectionValidationException(): ValidationException
+    {
+        return ValidationException::withMessages([
+            $this->getStatePath() => __('media-manager::media-manager.messages.selection_unavailable'),
+        ]);
+    }
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -129,6 +176,8 @@ class MediaPicker extends FileUpload
                 ->icon(Heroicon::FolderOpen)
                 ->color('primary')
                 ->schema(function (MediaPicker $component, Action $action): array {
+                    /** @var MediaManagerPlugin $plugin */
+                    $plugin = filament('media-manager');
                     $pickerId = $component->getPickerId();
                     $actionIndex = $action->getNestingIndex() ?? array_key_last($action->getLivewire()->mountedActions);
                     $statePath = "mountedActions.{$actionIndex}.data.selected_ids";
@@ -146,7 +195,7 @@ class MediaPicker extends FileUpload
                             ->toArray();
 
                     return [
-                        Livewire::make(MediaBrowser::class, [
+                        Livewire::make($plugin->getMediaBrowser(), [
                             'isPicker' => true,
                             'multiple' => $component->isMultiple(),
                             'selectedItems' => $items,
@@ -154,7 +203,9 @@ class MediaPicker extends FileUpload
                             'statePath' => $statePath,
                             'acceptedFileTypes' => $component->getAcceptedFileTypes(),
                             'onSelect' => null,
-                            'currentFolderId' => (int) $currentFolderId ?: null,
+                            'currentFolderId' => (is_int($currentFolderId) || is_string($currentFolderId)) && $currentFolderId !== ''
+                                ? $currentFolderId
+                                : null,
                         ])->key("media-browser-{$pickerId}-{$actionIndex}"),
 
                         Hidden::make('selected_ids')
@@ -174,10 +225,16 @@ class MediaPicker extends FileUpload
                     $identifiers = array_filter(explode(',', $data['selected_ids'] ?? ''));
                     /** @var MediaManagerPlugin $plugin */
                     $plugin = filament('media-manager');
-                    $fileModel = $plugin->getFileModel();
-                    $files = $fileModel::whereIn('id', $identifiers)->get();
 
-                    $component->state($identifiers);
+                    try {
+                        $files = $plugin->resolveFilesOrFail($identifiers);
+                    } catch (UnresolvableMediaSelection) {
+                        $component->notifyUnavailableSelection();
+
+                        return;
+                    }
+
+                    $component->state($files->modelKeys());
                 })
         );
 
@@ -186,8 +243,7 @@ class MediaPicker extends FileUpload
         $this->getUploadedFileUsing(static function (MediaPicker $component, string $file): ?array {
             /** @var MediaManagerPlugin $plugin */
             $plugin = filament('media-manager');
-            $fileModel = $plugin->getFileModel();
-            $fileRecord = $fileModel::find($file);
+            $fileRecord = $plugin->resolveFile($file);
 
             if (! $fileRecord) {
                 return null;
@@ -217,11 +273,11 @@ class MediaPicker extends FileUpload
                     /** @var MediaManagerPlugin $plugin */
                     $plugin = filament('media-manager');
                     $folderModel = $plugin->getFolderModel();
-                    $folder = $folderModel::firstOrCreate([
+                    $folder = $plugin->scopeFolderQuery($folderModel::query())->firstOrCreate([
                         'name' => $segment,
                         'parent_id' => $parentId,
                     ]);
-                    $parentId = $folder->id;
+                    $parentId = $folder->getKey();
                 }
                 $folderId = $parentId;
             }
@@ -248,7 +304,7 @@ class MediaPicker extends FileUpload
                 'height' => $media->getCustomProperty('height'),
             ]);
 
-            return (string) $fileModel->id;
+            return (string) $fileModel->getKey();
         });
 
         // Map IDs/Relationships from model to Identifiers for the picker
@@ -262,7 +318,9 @@ class MediaPicker extends FileUpload
                         if ($relationship instanceof BelongsTo) {
                             $state = $record->getAttribute($relationship->getForeignKeyName());
                         } elseif ($relationship instanceof BelongsToMany or $relationship instanceof MorphToMany) {
-                            $state = $relationship->get();
+                            /** @var MediaManagerPlugin $plugin */
+                            $plugin = filament('media-manager');
+                            $state = $plugin->scopeFileQuery($relationship->getQuery())->get();
                         }
                     } else {
                         $state = $record->getAttribute($component->getName());
@@ -271,13 +329,13 @@ class MediaPicker extends FileUpload
             }
 
             if ($state instanceof Collection) {
-                $component->state($state->map(fn ($file) => (string) $file->id)->filter()->values()->toArray());
+                $component->state($state->map(fn ($file) => (string) $file->getKey())->filter()->values()->toArray());
 
                 return;
             }
 
             if ($state instanceof Model) {
-                $component->state($component->isMultiple() ? [(string) $state->id] : (string) $state->id);
+                $component->state($component->isMultiple() ? [(string) $state->getKey()] : (string) $state->getKey());
 
                 return;
             }
@@ -295,7 +353,13 @@ class MediaPicker extends FileUpload
 
         // Map identifiers back to the database relationships
         $this->dehydrateStateUsing(static function (MediaPicker $component, $state) {
-            $identifiers = $component->getIdentifiersFromState($state);
+            try {
+                $identifiers = $component->getResolvedIdentifiersFromState($state);
+            } catch (UnresolvableMediaSelection) {
+                $component->notifyUnavailableSelection();
+
+                throw $component->unavailableSelectionValidationException();
+            }
 
             if ($component->isMultiple()) {
                 return $identifiers;
@@ -307,17 +371,20 @@ class MediaPicker extends FileUpload
         // Manually handle relationship saving
         $this->saveRelationshipsUsing(static function (MediaPicker $component, $state): void {
             $relationship = $component->getRelationship();
-            $identifiers = $component->getIdentifiersFromState($state);
+
+            try {
+                $files = $component->getResolvedFilesFromState($state);
+            } catch (UnresolvableMediaSelection) {
+                $component->notifyUnavailableSelection();
+
+                return;
+            }
+            $identifiers = $files->modelKeys();
 
             if ($relationship instanceof BelongsTo) {
                 $record = $component->getRecord();
-                $column = $relationship->getForeignKeyName();
-                $id = $identifiers[0] ?? null;
-
-                if ($record->{$column} != $id) {
-                    $record->{$column} = $id;
-                    $record->save();
-                }
+                $relationship->associate($files->first());
+                $record->save();
 
                 return;
             }

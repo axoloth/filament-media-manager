@@ -11,7 +11,7 @@
 }"
     x-on:media-picker-selected.stop="selectedFile = $event.detail.state">
     <div class="flex-1 overflow-hidden min-h-[400px]">
-        @livewire('media-browser', ['isPicker' => true])
+        @livewire(filament('media-manager')->getMediaBrowser(), ['isPicker' => true])
     </div>
 
     <div class="flex items-center justify-end gap-x-3 p-4 border-t dark:border-gray-700">

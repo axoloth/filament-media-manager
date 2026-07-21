@@ -53,7 +53,7 @@
         <x-filament::modal :id="'media-picker-modal-' . $getId()" width="5xl" :close-by-clicking-away="false">
             <template x-if="isOpen">
                 <div class="h-[80vh] overflow-y-auto p-1">
-                    @livewire('media-browser', ['isPicker' => true, 'pickerId' => $getId(), 'pickedFiles' => []])
+                    @livewire(filament('media-manager')->getMediaBrowser(), ['isPicker' => true, 'pickerId' => $getId(), 'pickedFiles' => []])
                 </div>
             </template>
         </x-filament::modal>

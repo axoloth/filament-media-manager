@@ -5,8 +5,10 @@ namespace Slimani\MediaManager\Form\Components;
 use Closure;
 use Filament\Actions\Action;
 use Filament\Forms\Components\FileUpload;
+use Filament\Notifications\Notification;
 use Illuminate\Database\Eloquent\Model;
 use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
+use Slimani\MediaManager\Exceptions\UnresolvableMediaSelection;
 use Slimani\MediaManager\MediaManagerPlugin;
 
 class MediaFileUpload extends FileUpload
@@ -24,8 +26,7 @@ class MediaFileUpload extends FileUpload
 
             /** @var MediaManagerPlugin $plugin */
             $plugin = filament('media-manager');
-            $fileModelClass = $plugin->getFileModel();
-            $fileModel = $fileModelClass::find($file);
+            $fileModel = $plugin->resolveFile($file);
 
             if (! $fileModel) {
                 return null;
@@ -61,7 +62,7 @@ class MediaFileUpload extends FileUpload
                 'height' => $media->getCustomProperty('height'),
             ]);
 
-            return (string) $fileModel->id;
+            return (string) $fileModel->getKey();
         });
 
         $this->hintAction(
@@ -80,7 +81,20 @@ class MediaFileUpload extends FileUpload
             Action::make('selectMedia')
                 ->hidden()
                 ->action(function (array $data, MediaFileUpload $component) {
-                    $component->state($data['file']);
+                    /** @var MediaManagerPlugin $plugin */
+                    $plugin = filament('media-manager');
+                    try {
+                        $file = $plugin->resolveFilesOrFail([$data['file']])->first();
+                    } catch (UnresolvableMediaSelection) {
+                        Notification::make()
+                            ->danger()
+                            ->title(__('media-manager::media-manager.messages.selection_unavailable'))
+                            ->send();
+
+                        return;
+                    }
+
+                    $component->state($file?->getKey());
                 }),
         ]);
     }

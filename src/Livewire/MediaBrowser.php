@@ -29,12 +29,15 @@ use Filament\Support\Enums\TextSize;
 use Filament\Support\Icons\Heroicon;
 use Hugomyb\FilamentMediaAction\Actions\MediaAction;
 use Illuminate\Contracts\View\View;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Blade;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\HtmlString;
@@ -44,6 +47,7 @@ use Livewire\Component;
 use Livewire\WithFileUploads;
 use Livewire\WithPagination;
 use Slimani\MediaManager\Components\MediaItem;
+use Slimani\MediaManager\Exceptions\UnresolvableMediaSelection;
 use Slimani\MediaManager\Infolists\Components\RepeatableEntry as CustomRepeatableEntry;
 use Slimani\MediaManager\MediaManagerPlugin;
 use Slimani\MediaManager\Models\File;
@@ -51,7 +55,7 @@ use Slimani\MediaManager\Models\Folder;
 
 /**
  * @property-read Collection $items
- * @property-read \Illuminate\Database\Eloquent\Collection<int, Model> $tags
+ * @property-read EloquentCollection<int, Model> $tags
  *
  *
  * no need to add HasSchemas because interface HasForms extends HasSchemas
@@ -73,31 +77,32 @@ class MediaBrowser extends Component implements HasActions, HasForms
         $this->cachedSchemas = [];
     }
 
-    /** @var Folder|null */
-    public ?Model $currentFolder = null;
+    public ?Folder $currentFolder = null;
 
-    protected function getFileModel(): string
+    /**
+     * Return the active Media Manager plugin instance.
+     */
+    protected function getPlugin(): MediaManagerPlugin
     {
         /** @var MediaManagerPlugin $plugin */
         $plugin = filament('media-manager');
 
-        return $plugin->getFileModel();
+        return $plugin;
+    }
+
+    protected function getFileModel(): string
+    {
+        return $this->getPlugin()->getFileModel();
     }
 
     protected function getFolderModel(): string
     {
-        /** @var MediaManagerPlugin $plugin */
-        $plugin = filament('media-manager');
-
-        return $plugin->getFolderModel();
+        return $this->getPlugin()->getFolderModel();
     }
 
     protected function getTagModel(): string
     {
-        /** @var MediaManagerPlugin $plugin */
-        $plugin = filament('media-manager');
-
-        return $plugin->getTagModel();
+        return $this->getPlugin()->getTagModel();
     }
 
     // UI State
@@ -107,7 +112,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
     public string $sortDirection = 'asc';
 
-    public ?int $currentFolderId = null;
+    public int|string|null $currentFolderId = null;
 
     public array $breadcrumbs = [];
 
@@ -116,9 +121,9 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
     public array $activeTags = [];
 
-    public ?int $editingFolderId = null;
+    public int|string|null $editingFolderId = null;
 
-    public ?int $selectedFileId = null;
+    public int|string|null $selectedFileId = null;
 
     // Picker State
     public bool $showDetails = true;
@@ -230,7 +235,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
         ?string $onSelect = null,
         ?string $statePath = null,
         ?array $acceptedFileTypes = [],
-        ?int $currentFolderId = null
+        int|string|null $currentFolderId = null
     ): void {
         $this->isPicker = $isPicker;
         $this->multiple = $multiple;
@@ -244,16 +249,39 @@ class MediaBrowser extends Component implements HasActions, HasForms
             $currentFolderId = request()->query('folder');
         }
 
-        $this->currentFolderId = $currentFolderId;
-
         if ($this->serializedOnSelect) {
             $this->executeOnSelect();
         }
 
-        if ($this->currentFolderId) {
-            $this->currentFolder = $this->getFolderModel()::query()->with(['tags'])->withCount(['children', 'files'])->find($this->currentFolderId);
+        $this->setCurrentFolder($currentFolderId);
+    }
+
+    /**
+     * Validate folder identifiers assigned directly through Livewire or the query string.
+     */
+    public function updatedCurrentFolderId(int|string|null $identifier): void
+    {
+        if ($identifier === null || $identifier === '' || $identifier === 0 || $identifier === '0') {
+            $this->currentFolderId = null;
+            $this->currentFolder = null;
             $this->generateBreadcrumbs();
+
+            return;
         }
+
+        $folder = $this->getPlugin()->resolveFolder($identifier);
+
+        if (! $folder) {
+            $this->currentFolderId = $identifier;
+            $this->currentFolder = null;
+            $this->generateBreadcrumbs();
+
+            return;
+        }
+
+        $this->currentFolderId = $folder->getKey();
+        $this->currentFolder = $this->loadFolderForDisplay($folder);
+        $this->generateBreadcrumbs();
     }
 
     #[On('open-media-browser')]
@@ -265,6 +293,11 @@ class MediaBrowser extends Component implements HasActions, HasForms
             ->map(fn ($id) => (is_string($id) && (str_starts_with($id, 'file-') || str_starts_with($id, 'folder-'))) ? $id : "file-{$id}")
             ->toArray();
         $this->pickerId = $pickerId;
+
+        $resolvedItems = $this->resolveSelectedItems();
+        $this->selectedItems = $resolvedItems === null
+            ? []
+            : array_column($resolvedItems, 'key');
 
         if (count($this->selectedItems) === 1) {
             $this->locateItem(reset($this->selectedItems));
@@ -279,6 +312,193 @@ class MediaBrowser extends Component implements HasActions, HasForms
     public function updatedSelectedItems(): void
     {
         $this->syncState();
+    }
+
+    /**
+     * Parse a client-provided selection key into a supported media type and identifier.
+     *
+     * @return array{0: 'file'|'folder', 1: int|string}|null
+     */
+    protected function parseItemKey(mixed $itemKey): ?array
+    {
+        if (is_int($itemKey)) {
+            return ['file', $itemKey];
+        }
+
+        if (! is_string($itemKey) || $itemKey === '') {
+            return null;
+        }
+
+        foreach (['file', 'folder'] as $type) {
+            $prefix = "{$type}-";
+
+            if (str_starts_with($itemKey, $prefix)) {
+                $identifier = substr($itemKey, strlen($prefix));
+
+                return $identifier === '' ? null : [$type, $identifier];
+            }
+        }
+
+        // Unprefixed keys are file identifiers because the caller already knows the expected type.
+        return ['file', $itemKey];
+    }
+
+    /**
+     * Resolve one client-provided selection key through the configured resolvers.
+     *
+     * @return array{type: 'file'|'folder', model: File|Folder, key: string}|null
+     */
+    protected function resolveItemKey(mixed $itemKey): ?array
+    {
+        $parsed = $this->parseItemKey($itemKey);
+
+        if (! $parsed) {
+            return null;
+        }
+
+        [$type, $identifier] = $parsed;
+        $model = $type === 'file'
+            ? $this->getPlugin()->resolveFile($identifier)
+            : $this->getPlugin()->resolveFolder($identifier);
+
+        if (! $model) {
+            return null;
+        }
+
+        return [
+            'type' => $type,
+            'model' => $model,
+            'key' => "{$type}-{$model->getKey()}",
+        ];
+    }
+
+    /**
+     * Resolve the complete current selection without allowing partial results.
+     *
+     * @return array<int, array{type: 'file'|'folder', model: File|Folder, key: string}>|null
+     */
+    protected function resolveSelectedItems(): ?array
+    {
+        $resolved = [];
+
+        foreach ($this->selectedItems as $itemKey) {
+            $item = $this->resolveItemKey($itemKey);
+
+            if (! $item) {
+                return null;
+            }
+
+            $resolved[$item['key']] = $item;
+        }
+
+        return array_values($resolved);
+    }
+
+    /**
+     * Resolve the current folder again immediately before a read or mutation.
+     */
+    protected function resolveCurrentFolder(): ?Folder
+    {
+        if ($this->currentFolderId === null) {
+            return null;
+        }
+
+        $folder = $this->getPlugin()->resolveFolder($this->currentFolderId);
+
+        if (! $folder) {
+            throw new UnresolvableMediaSelection('One or more selected media items are unavailable.');
+        }
+
+        return $folder;
+    }
+
+    /**
+     * Notify the user that an operation was rejected without exposing an identifier.
+     */
+    protected function notifyUnavailableSelection(): void
+    {
+        Notification::make()
+            ->title(__('media-manager::media-manager.messages.selection_unavailable'))
+            ->warning()
+            ->send();
+    }
+
+    protected function notifyInvalidMove(): void
+    {
+        Notification::make()
+            ->title(__('media-manager::media-manager.messages.invalid_move'))
+            ->warning()
+            ->send();
+    }
+
+    protected function getResolvableFolderQuery(): Builder
+    {
+        $folderModel = $this->getFolderModel();
+
+        return $this->getPlugin()->scopeFolderQuery($folderModel::query());
+    }
+
+    protected function getScopedFileQuery(): Builder
+    {
+        $fileModel = $this->getFileModel();
+
+        return $this->getPlugin()->scopeFileQuery($fileModel::query());
+    }
+
+    protected function loadFolderForDisplay(Folder $folder): Folder
+    {
+        $plugin = $this->getPlugin();
+
+        return $folder
+            ->load(['tags'])
+            ->loadCount([
+                'children' => fn (Builder $query): Builder => $plugin->scopeFolderQuery($query),
+                'files' => fn (Builder $query): Builder => $plugin->scopeFileQuery($query),
+            ]);
+    }
+
+    /**
+     * Return only descendant identifiers admitted by the configured folder query scope.
+     *
+     * @return array<int, int|string>
+     */
+    protected function getScopedDescendantFolderIds(Folder $folder): array
+    {
+        $identifiers = $folder->getAllDescendantIds();
+
+        if ($identifiers === []) {
+            return [];
+        }
+
+        $folderModel = $this->getFolderModel();
+        $keyName = (new $folderModel)->getKeyName();
+
+        return $this->getPlugin()
+            ->scopeFolderQuery($folderModel::query())
+            ->whereKey($identifiers)
+            ->pluck($keyName)
+            ->all();
+    }
+
+    /**
+     * Calculate folder details only after every contributing model has been resolved.
+     *
+     * @return array{files_count: int, folders_count: int, total_size: int}
+     */
+    protected function getResolvedFolderStats(Folder $folder): array
+    {
+        $descendantIds = $this->getScopedDescendantFolderIds($folder);
+
+        $folderIds = array_merge([$folder->getKey()], $descendantIds);
+        $files = $this->getScopedFileQuery()
+            ->whereIn('folder_id', $folderIds)
+            ->get();
+
+        return [
+            'files_count' => $files->count(),
+            'folders_count' => count($descendantIds),
+            'total_size' => (int) $files->sum('size'),
+        ];
     }
 
     public function getActions(): array
@@ -539,7 +759,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
                                                 Grid::make(1)->schema(fn () => collect($items)->map(function ($item) {
                                                     $type = $item instanceof ($this->getFolderModel()) ? 'folder' : 'file';
-                                                    $itemKey = "{$type}-{$item->id}";
+                                                    $itemKey = "{$type}-{$item->getKey()}";
 
                                                     return TextEntry::make('item_'.$itemKey)
                                                         ->hiddenLabel()
@@ -636,17 +856,21 @@ class MediaBrowser extends Component implements HasActions, HasForms
                                             $itemKey = "file-{$itemKey}";
                                         }
 
-                                        [$type, $id] = explode('-', $itemKey);
+                                        $item = $this->resolveItemKey($itemKey);
 
-                                        if ($type === 'file') {
-                                            $file = $this->getFileModel()::find($id);
-
-                                            return $file ? $this->fileDetailsSchema($file) : [];
+                                        if (! $item) {
+                                            return [];
                                         }
 
-                                        $folder = $this->getFolderModel()::find($id);
+                                        if ($item['type'] === 'file' && $item['model'] instanceof File) {
+                                            return $this->fileDetailsSchema($item['model']);
+                                        }
 
-                                        return $folder ? $this->folderDetailsSchema($folder) : [];
+                                        if ($item['type'] === 'folder' && $item['model'] instanceof Folder) {
+                                            return $this->folderDetailsSchema($item['model']);
+                                        }
+
+                                        return [];
                                     }),
 
                                 // 2. NO SELECTION FALLBACK (Current Folder or Root)
@@ -683,32 +907,44 @@ class MediaBrowser extends Component implements HasActions, HasForms
             ]);
     }
 
-    public function deleteFile(int $id): void
+    public function deleteFile(int|string $id): void
     {
-        $file = $this->getFileModel()::find($id);
-        if ($file) {
-            $idToRemove = "file-{$id}";
-            $this->selectedItems = collect($this->selectedItems)
-                ->reject(fn ($item) => $item === $idToRemove)
-                ->values()
-                ->toArray();
+        $file = $this->getPlugin()->resolveFile($id);
 
-            $file->delete();
-            $this->selectedFileId = null;
-            $this->clearCachedSchemas();
-            $this->dispatch('media-deleted');
-            $this->syncState(); // Added syncState call
-        }
-    }
+        if (! $file) {
+            $this->notifyUnavailableSelection();
 
-    public function selectFile(int $id): void
-    {
-        $file = $this->getFileModel()::find($id);
-
-        if ($this->isPicker && $file && ! $this->isAccepted($file)) {
             return;
         }
 
+        $idToRemove = "file-{$file->getKey()}";
+        $this->selectedItems = collect($this->selectedItems)
+            ->reject(fn ($item) => $item === $idToRemove)
+            ->values()
+            ->toArray();
+
+        $file->delete();
+        $this->selectedFileId = null;
+        $this->clearCachedSchemas();
+        $this->dispatch('media-deleted');
+        $this->syncState();
+    }
+
+    public function selectFile(int|string $id): void
+    {
+        $file = $this->getPlugin()->resolveFile($id);
+
+        if (! $file) {
+            $this->notifyUnavailableSelection();
+
+            return;
+        }
+
+        if ($this->isPicker && ! $this->isAccepted($file)) {
+            return;
+        }
+
+        $id = $file->getKey();
         $this->selectedFileId = $id;
 
         if ($this->isPicker && ! $this->multiple) {
@@ -726,13 +962,18 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
     public function toggleSelection($id): void
     {
-        if (str_starts_with($id, 'file-')) {
-            $fileId = str_replace('file-', '', $id);
-            $file = $this->getFileModel()::find($fileId);
+        $item = $this->resolveItemKey($id);
 
-            if ($this->isPicker && $file && ! $this->isAccepted($file)) {
-                return;
-            }
+        if (! $item) {
+            $this->notifyUnavailableSelection();
+
+            return;
+        }
+
+        $id = $item['key'];
+
+        if ($this->isPicker && $item['type'] === 'file' && ! $this->isAccepted($item['model'])) {
+            return;
         }
 
         if (collect($this->selectedItems)->contains($id)) {
@@ -754,6 +995,20 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
     public function addToSelection(string $id): void
     {
+        $item = $this->resolveItemKey($id);
+
+        if (! $item) {
+            $this->notifyUnavailableSelection();
+
+            return;
+        }
+
+        $id = $item['key'];
+
+        if ($this->isPicker && $item['type'] === 'file' && ! $this->isAccepted($item['model'])) {
+            return;
+        }
+
         if (! in_array($id, $this->selectedItems)) {
             if ($this->isPicker && ! $this->multiple) {
                 $this->selectedItems = [$id];
@@ -778,14 +1033,23 @@ class MediaBrowser extends Component implements HasActions, HasForms
             /** @var \Closure $callback */
             $callback = unserialize($this->serializedOnSelect)->getClosure();
 
-            $fileIds = collect($this->selectedItems)
-                ->filter(fn ($i) => str_starts_with($i, 'file-'))
-                ->map(fn ($i) => str_replace('file-', '', $i))
-                ->toArray();
+            $items = $this->resolveSelectedItems();
 
-            $files = $this->getFileModel()::whereIn('id', $fileIds)->get();
+            if ($items === null) {
+                $this->notifyUnavailableSelection();
+
+                return;
+            }
+
+            $fileIds = collect($items)
+                ->where('type', 'file')
+                ->map(fn (array $item) => $item['model']->getKey())
+                ->all();
+            $files = $this->getPlugin()->resolveFilesOrFail($fileIds);
 
             $callback($files, $this);
+        } catch (UnresolvableMediaSelection) {
+            $this->notifyUnavailableSelection();
         } catch (\Throwable $e) {
             Log::error('Failed to execute onSelect closure: '.$e->getMessage());
         }
@@ -793,11 +1057,17 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
     protected function syncState(): void
     {
-        $ids = collect($this->selectedItems)
-            ->filter(fn ($i) => str_starts_with($i, 'file-'))
-            ->map(fn ($i) => (int) str_replace('file-', '', $i))
+        $items = $this->resolveSelectedItems();
+
+        if ($items === null) {
+            return;
+        }
+
+        $ids = collect($items)
+            ->where('type', 'file')
+            ->map(fn (array $item): int|string => $item['model']->getKey())
             ->values()
-            ->toArray();
+            ->all();
 
         if ($this->statePath) {
             $this->dispatch('sync-picker-ids',
@@ -838,25 +1108,33 @@ class MediaBrowser extends Component implements HasActions, HasForms
     /**
      * @param  ImageEntry  $component
      */
-    public function getRepeaterItemKey(Entry $component, string $prefix, string $suffix): int
+    public function getRepeaterItemKey(Entry $component, string $prefix, string $suffix): string
     {
         return str($component->getStatePath())
             ->replaceFirst($prefix, '')
             ->replaceEnd($suffix, '')
-            ->toInteger();
+            ->toString();
     }
 
     protected function applySearchAndFiltersAndDeepSearchToQuery($query, $isFolder = false)
     {
         $column = $isFolder ? 'parent_id' : 'folder_id';
 
+        try {
+            $currentFolder = $this->resolveCurrentFolder();
+        } catch (UnresolvableMediaSelection) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        $currentFolderId = $currentFolder?->getKey();
+
         if ($this->search || $this->hasActiveFilters()) {
             // 1. Recursive Tree Scope
-            if ($this->currentFolderId !== null) {
+            if ($currentFolderId !== null) {
                 // Fetch current folder + all recursive descendants
                 $folderIds = array_merge(
-                    [$this->currentFolderId],
-                    $this->currentFolder?->getAllDescendantIds() ?? []
+                    [$currentFolderId],
+                    $this->getScopedDescendantFolderIds($currentFolder)
                 );
                 $query->whereIn($column, $folderIds);
             }
@@ -883,7 +1161,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
             }
         } else {
             // Not searching/filtering: only show direct children of the current folder
-            $query->where($column, $this->currentFolderId);
+            $query->where($column, $currentFolderId);
         }
 
         return $query;
@@ -896,9 +1174,12 @@ class MediaBrowser extends Component implements HasActions, HasForms
             return collect();
         }
 
-        $query = $this->getFolderModel()::query()
+        $query = $this->getResolvableFolderQuery()
             ->with(['tags'])
-            ->withCount(['children', 'files']);
+            ->withCount([
+                'children' => fn (Builder $query): Builder => $this->getPlugin()->scopeFolderQuery($query),
+                'files' => fn (Builder $query): Builder => $this->getPlugin()->scopeFileQuery($query),
+            ]);
 
         $query = $this->applySearchAndFiltersAndDeepSearchToQuery($query, true);
 
@@ -907,7 +1188,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
     public function getMediaFilesProperty()
     {
-        $query = $this->getFileModel()::query()->with(['tags']);
+        $query = $this->getScopedFileQuery()->with(['tags']);
 
         $query = $this->applySearchAndFiltersAndDeepSearchToQuery($query, false);
 
@@ -938,20 +1219,15 @@ class MediaBrowser extends Component implements HasActions, HasForms
     public function getItemsProperty()
     {
         if ($this->showSelectedOnly) {
-            $selectedFolderIds = [];
-            $selectedFileIds = [];
-
-            foreach ($this->selectedItems as $itemKey) {
-                [$type, $id] = explode('-', $itemKey);
-                if ($type === 'folder') {
-                    $selectedFolderIds[] = $id;
-                } else {
-                    $selectedFileIds[] = $id;
-                }
-            }
-
-            $folders = $this->getFolderModel()::query()->whereIn('id', $selectedFolderIds)->with(['tags'])->withCount(['children', 'files'])->get();
-            $files = $this->getFileModel()::query()->whereIn('id', $selectedFileIds)->with(['tags'])->get();
+            $resolvedItems = $this->resolveSelectedItems() ?? [];
+            $folders = collect($resolvedItems)
+                ->where('type', 'folder')
+                ->map(fn (array $item) => $this->loadFolderForDisplay($item['model']))
+                ->values();
+            $files = collect($resolvedItems)
+                ->where('type', 'file')
+                ->map(fn (array $item) => $item['model']->load(['tags']))
+                ->values();
             $allItems = $folders->concat($files);
         } else {
             $folders = $this->getFoldersProperty();
@@ -1007,7 +1283,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
         if ($perPage === 'all') {
             $items = $allItems->mapWithKeys(fn ($item) => [
-                ($item instanceof ($this->getFolderModel()) ? 'folder-' : 'file-').$item->id => $item,
+                ($item instanceof ($this->getFolderModel()) ? 'folder-' : 'file-').$item->getKey() => $item,
             ]);
 
             return new LengthAwarePaginator(
@@ -1023,7 +1299,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
         }
         $items = $allItems->forPage($page, $perPage)
             ->mapWithKeys(fn ($item) => [
-                ($item instanceof ($this->getFolderModel()) ? 'folder-' : 'file-').$item->id => $item,
+                ($item instanceof ($this->getFolderModel()) ? 'folder-' : 'file-').$item->getKey() => $item,
             ]);
 
         return new LengthAwarePaginator(
@@ -1038,19 +1314,19 @@ class MediaBrowser extends Component implements HasActions, HasForms
         );
     }
 
-    public function getSelectedFileProperty(): File|array|null
+    public function getSelectedFileProperty(): ?File
     {
         if (count($this->selectedItems) !== 1) {
             return null;
         }
 
-        [$type, $id] = explode('-', reset($this->selectedItems));
+        $item = $this->resolveItemKey(reset($this->selectedItems));
 
-        if ($type !== 'file') {
+        if (! $item || $item['type'] !== 'file') {
             return null;
         }
 
-        return $this->getFileModel()::find($id);
+        return $item['model'] instanceof File ? $item['model'] : null;
     }
 
     public function getSelectedItemsDataProperty(): array
@@ -1064,32 +1340,47 @@ class MediaBrowser extends Component implements HasActions, HasForms
         $totalSize = 0;
         $items = [];
 
-        foreach ($this->selectedItems as $itemKey) {
-            [$type, $id] = explode('-', $itemKey);
+        $resolvedItems = $this->resolveSelectedItems();
+
+        if ($resolvedItems === null) {
+            return [];
+        }
+
+        foreach ($resolvedItems as $item) {
+            $type = $item['type'];
 
             if ($type === 'folder') {
-                $folder = $this->getFolderModel()::find($id);
+                $folder = $item['model'];
 
-                if ($folder) {
-                    $items[] = $folder;
-                    $descendantIds = $folder->getAllDescendantIds();
-                    $allFolderIdsInThisSelection = array_merge([$folder->id], $descendantIds);
-
-                    // Add all folders found in this branch to the total count
-                    $foldersCount += count($allFolderIdsInThisSelection);
-
-                    // Add all files found in this branch
-                    $filesCount += $this->getFileModel()::whereIn('folder_id', $allFolderIdsInThisSelection)->count();
-                    $totalSize += $this->getFileModel()::whereIn('folder_id', $allFolderIdsInThisSelection)->sum('size');
+                if (! $folder instanceof Folder) {
+                    return [];
                 }
+
+                $items[] = $folder;
+                $descendantIds = $this->getScopedDescendantFolderIds($folder);
+                $allFolderIdsInThisSelection = array_merge([$folder->getKey()], $descendantIds);
+
+                // Add all folders found in this branch to the total count
+                $foldersCount += count($allFolderIdsInThisSelection);
+
+                // Add all files found in this branch
+                $folderFiles = $this->getScopedFileQuery()
+                    ->whereIn('folder_id', $allFolderIdsInThisSelection)
+                    ->get();
+
+                $filesCount += $folderFiles->count();
+                $totalSize += (int) $folderFiles->sum('size');
             } else {
                 // It's a single file selection
-                $file = $this->getFileModel()::find($id);
-                if ($file) {
-                    $items[] = $file;
-                    $filesCount++;
-                    $totalSize += $file->size;
+                $file = $item['model'];
+
+                if (! $file instanceof File) {
+                    return [];
                 }
+
+                $items[] = $file;
+                $filesCount++;
+                $totalSize += $file->size;
             }
         }
 
@@ -1101,9 +1392,8 @@ class MediaBrowser extends Component implements HasActions, HasForms
         ];
     }
 
-    protected function fileDetailsSchema(Model $file): array
+    protected function fileDetailsSchema(File $file): array
     {
-        /** @var File $file */
         return [
             ImageEntry::make('sel_preview')
                 ->hiddenLabel()
@@ -1178,7 +1468,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
                     Action::make('locate')
                         ->iconButton()
                         ->icon(Heroicon::OutlinedMagnifyingGlassCircle)
-                        ->action(fn () => $this->locateItem("file-{$file->id}")),
+                        ->action(fn () => $this->locateItem("file-{$file->getKey()}")),
                     MediaAction::make($file->name)
                         ->iconButton()
                         ->slideOver()
@@ -1219,7 +1509,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
                     Action::make('editTags')
                         ->icon('heroicon-m-pencil-square')
                         ->action(function () use ($file) {
-                            $this->selectedFileId = $file->id;
+                            $this->selectedFileId = $file->getKey();
                             $this->editingFolderId = null;
                             $this->activeTags = $file->tags->pluck('name')->toArray();
                             $this->isEditingTags = true;
@@ -1230,10 +1520,13 @@ class MediaBrowser extends Component implements HasActions, HasForms
         ];
     }
 
-    protected function folderDetailsSchema(Model $folder): array
+    protected function folderDetailsSchema(Folder $folder): array
     {
-        /** @var Folder $folder */
-        $recursiveStats = $folder->getRecursiveStats();
+        try {
+            $recursiveStats = $this->getResolvedFolderStats($folder);
+        } catch (UnresolvableMediaSelection) {
+            return [];
+        }
 
         return [
             TextEntry::make('sel_folder_name')
@@ -1301,7 +1594,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
                     Action::make('editFolderTags')
                         ->icon('heroicon-m-pencil-square')
                         ->action(function () use ($folder) {
-                            $this->editingFolderId = $folder->id;
+                            $this->editingFolderId = $folder->getKey();
                             $this->selectedFileId = null;
                             $this->activeTags = $folder->tags->pluck('name')->toArray();
                             $this->isEditingTags = true;
@@ -1315,24 +1608,19 @@ class MediaBrowser extends Component implements HasActions, HasForms
     {
         $this->search = '';
 
-        if (! str_contains($itemKey, '-')) {
-            $itemKey = "file-{$itemKey}";
+        $item = $this->resolveItemKey($itemKey);
+
+        if (! $item) {
+            $this->notifyUnavailableSelection();
+
+            return;
         }
 
-        [$type, $id] = explode('-', $itemKey);
-
-        $parentId = null;
-        if ($type === 'folder') {
-            $folder = $this->getFolderModel()::find($id);
-            if ($folder) {
-                $parentId = $folder->parent_id;
-            }
-        } else {
-            $file = $this->getFileModel()::find($id);
-            if ($file) {
-                $parentId = $file->folder_id;
-            }
-        }
+        $type = $item['type'];
+        $id = $item['model']->getKey();
+        $parentId = $type === 'folder'
+            ? $item['model']->getAttribute('parent_id')
+            : $item['model']->getAttribute('folder_id');
 
         // 1. Move to the correct folder
         $this->setCurrentFolder($parentId);
@@ -1385,7 +1673,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
             })->values();
 
             $index = $allItems->search(function ($item) use ($type, $id) {
-                return ($item instanceof ($this->getFolderModel()) ? 'folder' : 'file') === $type && $item->id == $id;
+                return ($item instanceof ($this->getFolderModel()) ? 'folder' : 'file') === $type && (string) $item->getKey() === (string) $id;
             });
 
             if ($index !== false) {
@@ -1397,41 +1685,59 @@ class MediaBrowser extends Component implements HasActions, HasForms
         $this->clearCachedSchemas();
     }
 
-    public function setCurrentFolder(?int $id): void
+    public function setCurrentFolder(int|string|null $id): void
     {
-        $this->currentFolderId = $id;
-        $this->currentFolder = $id ? $this->getFolderModel()::query()->with(['tags'])->withCount(['children', 'files'])->find($id) : null;
+        if ($id === null || $id === '' || $id === 0 || $id === '0') {
+            $folder = null;
+        } else {
+            $folder = $this->getPlugin()->resolveFolder($id);
+
+            if (! $folder) {
+                $this->currentFolderId = $id;
+                $this->currentFolder = null;
+                $this->editingFolderId = null;
+                $this->isEditingTags = false;
+                $this->generateBreadcrumbs();
+
+                return;
+            }
+        }
+
+        $this->currentFolderId = $folder?->getKey();
+        $this->currentFolder = $folder ? $this->loadFolderForDisplay($folder) : null;
         $this->editingFolderId = null;
         $this->isEditingTags = false;
         $this->generateBreadcrumbs();
         $this->setPage(1, $this->getPageName());
 
-        $this->dispatch('media-folder-changed', folderId: $id, statePath: $this->statePath);
+        $this->dispatch('media-folder-changed', folderId: $this->currentFolderId, statePath: $this->statePath);
     }
 
     public function saveFileDetails(array $data): void
     {
         if (count($this->selectedItems) === 1) {
-            [$type, $id] = explode('-', reset($this->selectedItems));
+            $item = $this->resolveItemKey(reset($this->selectedItems));
 
-            if ($type === 'file') {
-                $file = $this->getFileModel()::find($id);
+            if ($item && $item['type'] === 'file') {
+                $file = $item['model'];
 
-                if ($file) {
-                    $file->update([
-                        'caption' => $data['caption'] ?? null,
-                        'alt_text' => $data['alt_text'] ?? null,
-                    ]);
+                $file->update([
+                    'caption' => $data['caption'] ?? null,
+                    'alt_text' => $data['alt_text'] ?? null,
+                ]);
 
-                    $this->clearCachedSchemas();
+                $this->clearCachedSchemas();
 
-                    Notification::make()
-                        ->title(__('media-manager::media-manager.messages.file_updated_successfully'))
-                        ->success()
-                        ->send();
-                }
+                Notification::make()
+                    ->title(__('media-manager::media-manager.messages.file_updated_successfully'))
+                    ->success()
+                    ->send();
+
+                return;
             }
         }
+
+        $this->notifyUnavailableSelection();
     }
 
     public function saveTags(): void
@@ -1439,16 +1745,12 @@ class MediaBrowser extends Component implements HasActions, HasForms
         $model = null;
 
         if (count($this->selectedItems) === 1) {
-            [$type, $id] = explode('-', reset($this->selectedItems));
-            if ($type === 'file') {
-                $model = $this->getFileModel()::find($id);
-            } else {
-                $model = $this->getFolderModel()::find($id);
-            }
+            $item = $this->resolveItemKey(reset($this->selectedItems));
+            $model = $item['model'] ?? null;
         } elseif ($this->editingFolderId) {
-            $model = $this->getFolderModel()::find($this->editingFolderId);
+            $model = $this->getPlugin()->resolveFolder($this->editingFolderId);
         } elseif ($this->currentFolderId) {
-            $model = $this->currentFolder;
+            $model = $this->getPlugin()->resolveFolder($this->currentFolderId);
         }
 
         if ($model) {
@@ -1457,6 +1759,8 @@ class MediaBrowser extends Component implements HasActions, HasForms
             })->toArray();
 
             $model->tags()->sync($tagIds);
+        } else {
+            $this->notifyUnavailableSelection();
         }
 
         $this->isEditingTags = false;
@@ -1471,10 +1775,13 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
         while ($folder) {
             array_unshift($breadcrumbs, [
-                'id' => $folder->id,
+                'id' => $folder->getKey(),
                 'name' => $folder->name,
             ]);
-            $folder = $folder->parent;
+            $parentId = $folder->getAttribute('parent_id');
+            $folder = $parentId === null
+                ? null
+                : $this->getPlugin()->resolveFolder($parentId);
         }
 
         $this->breadcrumbs = $breadcrumbs;
@@ -1511,7 +1818,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
             ->schema([
                 SelectTree::make('folder_id')
                     ->label(__('media-manager::media-manager.fields.target_folder'))
-                    ->query($this->getFolderModel()::query()->orderBy('name'), 'name', 'parent_id')
+                    ->query($this->getResolvableFolderQuery()->orderBy('name'), 'name', 'parent_id')
                     ->prepend([
                         'name' => __('media-manager::media-manager.messages.root'),
                         'value' => 0,
@@ -1528,11 +1835,11 @@ class MediaBrowser extends Component implements HasActions, HasForms
     {
         /** @var Folder $folder */
         $path = [$folder->name];
-        $parent = $folder->parent;
+        $parentId = $folder->getAttribute('parent_id');
 
-        while ($parent) {
+        while ($parentId !== null && ($parent = $this->getPlugin()->resolveFolder($parentId))) {
             array_unshift($path, $parent->name);
-            $parent = $parent->parent;
+            $parentId = $parent->getAttribute('parent_id');
         }
 
         return implode(' / ', $path);
@@ -1549,9 +1856,17 @@ class MediaBrowser extends Component implements HasActions, HasForms
                     ->required(),
             ])
             ->action(function (array $data) {
+                try {
+                    $parent = $this->resolveCurrentFolder();
+                } catch (UnresolvableMediaSelection) {
+                    $this->notifyUnavailableSelection();
+
+                    return;
+                }
+
                 $this->getFolderModel()::create([
                     'name' => $data['name'],
-                    'parent_id' => $this->currentFolderId,
+                    'parent_id' => $parent?->getKey(),
                 ]);
 
                 $this->dispatch('media-uploaded');
@@ -1597,6 +1912,14 @@ class MediaBrowser extends Component implements HasActions, HasForms
                     ->label(__('media-manager::media-manager.fields.alt_text')),
             ])
             ->action(function (array $data) {
+                try {
+                    $folder = $this->resolveCurrentFolder();
+                } catch (UnresolvableMediaSelection) {
+                    $this->notifyUnavailableSelection();
+
+                    return;
+                }
+
                 foreach ($data['files'] as $file) {
                     $filename = $file instanceof UploadedFile
                         ? $file->getClientOriginalName()
@@ -1607,7 +1930,7 @@ class MediaBrowser extends Component implements HasActions, HasForms
                     $fileModel = $this->getFileModel()::create([
                         'name' => $name,
                         'uploaded_by_user_id' => auth()->id(),
-                        'folder_id' => $this->currentFolderId,
+                        'folder_id' => $folder?->getKey(),
                         'caption' => $data['caption'] ?? null,
                         'alt_text' => $data['alt_text'] ?? null,
                     ]);
@@ -1700,10 +2023,18 @@ class MediaBrowser extends Component implements HasActions, HasForms
             return;
         }
 
-        $fileIds = collect($this->selectedItems)
-            ->filter(fn ($id) => str_starts_with($id, 'file-'))
-            ->map(fn ($id) => str_replace('file-', '', $id))
-            ->toArray();
+        $items = $this->resolveSelectedItems();
+
+        if ($items === null) {
+            $this->notifyUnavailableSelection();
+
+            return;
+        }
+
+        $fileIds = collect($items)
+            ->where('type', 'file')
+            ->map(fn (array $item) => $item['model']->getKey())
+            ->all();
 
         // If no items are selected in multiple, check if a single file is being viewed
         if (empty($fileIds) && $this->selectedFileId) {
@@ -1719,7 +2050,15 @@ class MediaBrowser extends Component implements HasActions, HasForms
             return;
         }
 
-        $uuids = $this->getFileModel()::with('media')->whereIn('id', $fileIds)->get()->map(fn ($file) => $file->getFirstMedia('default')?->uuid)->filter()->values()->toArray();
+        try {
+            $files = $this->getPlugin()->resolveFilesOrFail($fileIds)->load('media');
+        } catch (UnresolvableMediaSelection) {
+            $this->notifyUnavailableSelection();
+
+            return;
+        }
+
+        $uuids = $files->map(fn ($file) => $file->getFirstMedia('default')?->uuid)->filter()->values()->toArray();
 
         $this->dispatch('media-picker-selected', [
             'pickerId' => $this->pickerId,
@@ -1731,26 +2070,41 @@ class MediaBrowser extends Component implements HasActions, HasForms
 
     public function deleteSelectedItems(): void
     {
-        foreach ($this->selectedItems as $itemKey) {
-            if (! str_contains($itemKey, '-')) {
-                $itemKey = "file-{$itemKey}";
-            }
+        $items = $this->resolveSelectedItems();
 
-            [$type, $id] = explode('-', $itemKey);
+        if ($items === null) {
+            $this->notifyUnavailableSelection();
 
-            if ($type === 'folder') {
-                $folder = $this->getFolderModel()::find($id);
-                if ($folder) {
-                    // Recursive deletion of children and files
-                    $this->recursiveDeleteFolder($folder);
-                }
-            } else {
-                $file = $this->getFileModel()::find($id);
-                if ($file) {
-                    $file->delete();
-                }
-            }
+            return;
         }
+
+        try {
+            $plan = $this->buildDeletionPlan($items);
+        } catch (UnresolvableMediaSelection) {
+            $this->notifyUnavailableSelection();
+
+            return;
+        }
+
+        // Authorization is fully validated before the first mutation. The SQL transaction cannot
+        // restore a physical file that a model deletion has already removed from storage.
+        DB::transaction(function () use ($plan): void {
+            $deletedFileKeys = [];
+            $deletedFolderKeys = [];
+
+            foreach ($plan['root_folders'] as $folder) {
+                $this->recursiveDeleteFolder($folder, $deletedFileKeys, $deletedFolderKeys);
+            }
+
+            foreach ($plan['files'] as $file) {
+                $key = (string) $file->getKey();
+
+                if (! isset($deletedFileKeys[$key])) {
+                    $file->delete();
+                    $deletedFileKeys[$key] = true;
+                }
+            }
+        });
 
         $this->selectedItems = [];
         $this->clearCachedSchemas();
@@ -1763,53 +2117,197 @@ class MediaBrowser extends Component implements HasActions, HasForms
             ->send();
     }
 
-    protected function recursiveDeleteFolder(Model $folder): void
+    /**
+     * @param  array<string, bool>  $deletedFileKeys
+     * @param  array<string, bool>  $deletedFolderKeys
+     */
+    protected function recursiveDeleteFolder(Folder $folder, array &$deletedFileKeys, array &$deletedFolderKeys): void
     {
-        /** @var Folder $actualFolder */
-        $actualFolder = $folder;
+        $folderKey = (string) $folder->getKey();
 
-        // Delete all files in this folder
-        foreach ($actualFolder->files as $file) {
-            $file->delete();
+        if (isset($deletedFolderKeys[$folderKey])) {
+            return;
         }
 
-        // Recursively delete sub-folders
-        foreach ($actualFolder->children as $subFolder) {
-            $this->recursiveDeleteFolder($subFolder);
+        foreach ($folder->getRelation('children') as $subFolder) {
+            $this->recursiveDeleteFolder($subFolder, $deletedFileKeys, $deletedFolderKeys);
         }
 
-        // Finally delete the folder itself
-        $actualFolder->delete();
+        foreach ($folder->getRelation('files') as $file) {
+            $fileKey = (string) $file->getKey();
+
+            if (! isset($deletedFileKeys[$fileKey])) {
+                $file->delete();
+                $deletedFileKeys[$fileKey] = true;
+            }
+        }
+
+        $folder->delete();
+        $deletedFolderKeys[$folderKey] = true;
     }
 
-    public function moveSelectedItems(?int $targetFolderId): void
+    /**
+     * Build and validate the complete deletion graph before any database or storage mutation.
+     *
+     * @param  array<int, array{type: 'file'|'folder', model: File|Folder, key: string}>  $items
+     * @return array{files: EloquentCollection<int, File>, root_folders: EloquentCollection<int, Folder>}
+     */
+    protected function buildDeletionPlan(array $items): array
     {
-        // Treat 0 as null (Root)
-        $targetFolderId = ($targetFolderId === 0 || $targetFolderId === null) ? null : $targetFolderId;
+        $plugin = $this->getPlugin();
+        $plannedFiles = [];
+        $plannedFolders = [];
+        $selectedFolderKeys = [];
 
-        foreach ($this->selectedItems as $itemKey) {
-            if (! str_contains($itemKey, '-')) {
-                $itemKey = "file-{$itemKey}";
+        foreach ($items as $item) {
+            if ($item['type'] === 'file') {
+                $file = $item['model'];
+
+                if (! $file instanceof File) {
+                    throw new UnresolvableMediaSelection('One or more selected media items are unavailable.');
+                }
+
+                $plannedFiles[(string) $file->getKey()] = $file;
+
+                continue;
             }
 
-            [$type, $id] = explode('-', $itemKey);
+            $folder = $item['model'];
 
-            if ($type === 'folder') {
-                $folder = $this->getFolderModel()::find($id);
-                // Prevent moving a folder into itself or its descendants
-                if ($folder && $targetFolderId != $folder->id) {
-                    $descendantIds = $folder->getAllDescendantIds();
-                    if (! in_array($targetFolderId, $descendantIds)) {
-                        $folder->update(['parent_id' => $targetFolderId]);
-                    }
-                }
-            } else {
-                $file = $this->getFileModel()::find($id);
-                if ($file) {
-                    $file->update(['folder_id' => $targetFolderId]);
-                }
+            if (! $folder instanceof Folder) {
+                throw new UnresolvableMediaSelection('One or more selected media items are unavailable.');
+            }
+
+            $selectedFolderKeys[(string) $folder->getKey()] = true;
+            $folderIds = array_merge([$folder->getKey()], $folder->getAllDescendantIds());
+            $folderModel = $this->getFolderModel();
+            $scopedFolderIds = $plugin->scopeFolderQuery($folderModel::query())
+                ->whereKey($folderIds)
+                ->pluck((new $folderModel)->getKeyName())
+                ->all();
+
+            if (! $this->containSameIdentifiers($folderIds, $scopedFolderIds)) {
+                throw new UnresolvableMediaSelection('One or more selected media items are unavailable.');
+            }
+
+            foreach ($plugin->resolveFoldersOrFail($folderIds) as $resolvedFolder) {
+                $plannedFolders[(string) $resolvedFolder->getKey()] = $resolvedFolder;
+            }
+
+            $fileModel = $this->getFileModel();
+            $fileKeyName = (new $fileModel)->getKeyName();
+
+            // The unscoped key query detects hidden graph members without hydrating their models.
+            $fileIds = $fileModel::query()
+                ->whereIn('folder_id', $folderIds)
+                ->pluck($fileKeyName)
+                ->all();
+            $scopedFileIds = $plugin->scopeFileQuery($fileModel::query())
+                ->whereKey($fileIds)
+                ->pluck($fileKeyName)
+                ->all();
+
+            if (! $this->containSameIdentifiers($fileIds, $scopedFileIds)) {
+                throw new UnresolvableMediaSelection('One or more selected media items are unavailable.');
+            }
+
+            foreach ($plugin->resolveFilesOrFail($fileIds) as $resolvedFile) {
+                $plannedFiles[(string) $resolvedFile->getKey()] = $resolvedFile;
             }
         }
+
+        $folderCollection = new EloquentCollection(array_values($plannedFolders));
+        $fileCollection = new EloquentCollection(array_values($plannedFiles));
+
+        foreach ($folderCollection as $folder) {
+            $folder->setRelation('children', $folderCollection
+                ->filter(fn (Model $candidate): bool => (string) $candidate->getAttribute('parent_id') === (string) $folder->getKey())
+                ->values());
+            $folder->setRelation('files', $fileCollection
+                ->filter(fn (Model $file): bool => (string) $file->getAttribute('folder_id') === (string) $folder->getKey())
+                ->values());
+        }
+
+        $rootFolders = $folderCollection->filter(function (Folder $folder) use ($plannedFolders, $selectedFolderKeys): bool {
+            $parentId = $folder->getAttribute('parent_id');
+
+            while ($parentId !== null && isset($plannedFolders[(string) $parentId])) {
+                if (isset($selectedFolderKeys[(string) $parentId])) {
+                    return false;
+                }
+
+                $parentId = $plannedFolders[(string) $parentId]->getAttribute('parent_id');
+            }
+
+            return isset($selectedFolderKeys[(string) $folder->getKey()]);
+        })->values();
+
+        return ['files' => $fileCollection, 'root_folders' => $rootFolders];
+    }
+
+    protected function containSameIdentifiers(array $expected, array $actual): bool
+    {
+        $normalize = static function (array $identifiers): array {
+            $identifiers = array_values(array_unique(array_map('strval', $identifiers)));
+            sort($identifiers);
+
+            return $identifiers;
+        };
+
+        return $normalize($expected) === $normalize($actual);
+    }
+
+    public function moveSelectedItems(int|string|null $targetFolderId): void
+    {
+        // Treat 0 as null (Root)
+        $targetFolderId = ($targetFolderId === 0 || $targetFolderId === '0' || $targetFolderId === null) ? null : $targetFolderId;
+        $targetFolder = $targetFolderId === null
+            ? null
+            : $this->getPlugin()->resolveFolder($targetFolderId);
+        $items = $this->resolveSelectedItems();
+
+        if (($targetFolderId !== null && ! $targetFolder) || $items === null) {
+            $this->notifyUnavailableSelection();
+
+            return;
+        }
+
+        $resolvedTargetFolderId = $targetFolder?->getKey();
+
+        foreach ($items as $item) {
+            if ($item['type'] !== 'folder') {
+                continue;
+            }
+
+            $folder = $item['model'];
+
+            if (! $folder instanceof Folder) {
+                $this->notifyUnavailableSelection();
+
+                return;
+            }
+
+            $targetKey = $resolvedTargetFolderId === null ? null : (string) $resolvedTargetFolderId;
+            $descendantKeys = array_map('strval', $folder->getAllDescendantIds());
+
+            if ($targetKey === (string) $folder->getKey() || ($targetKey !== null && in_array($targetKey, $descendantKeys, true))) {
+                $this->notifyInvalidMove();
+
+                return;
+            }
+        }
+
+        DB::transaction(function () use ($items, $resolvedTargetFolderId): void {
+            foreach ($items as $item) {
+                if ($item['type'] === 'folder') {
+                    $folder = $item['model'];
+
+                    $folder->update(['parent_id' => $resolvedTargetFolderId]);
+                } else {
+                    $item['model']->update(['folder_id' => $resolvedTargetFolderId]);
+                }
+            }
+        });
 
         $this->selectedItems = [];
         $this->clearCachedSchemas();

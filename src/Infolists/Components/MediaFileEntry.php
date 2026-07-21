@@ -7,7 +7,6 @@ use Hugomyb\FilamentMediaAction\Actions\MediaAction;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
 use Slimani\MediaManager\MediaManagerPlugin;
-use Slimani\MediaManager\Models\File;
 
 class MediaFileEntry extends ImageEntry
 {
@@ -46,36 +45,27 @@ class MediaFileEntry extends ImageEntry
             return collect();
         }
 
-        // If it's already a collection or array of models
-        if ($state instanceof Collection) {
-            return $state->filter(fn ($item) => $item instanceof File);
-        }
+        /** @var MediaManagerPlugin $plugin */
+        $plugin = filament('media-manager');
+        $fileModel = $plugin->getFileModel();
+        $values = $state instanceof Collection ? $state->all() : (is_array($state) ? $state : [$state]);
+        $ids = collect($values)
+            ->map(function (mixed $value) use ($fileModel): int|string|null {
+                if ($value instanceof Model) {
+                    return $value instanceof $fileModel ? $value->getKey() : null;
+                }
 
-        if ($state instanceof File) {
-            return collect([$state]);
-        }
-
-        $ids = is_array($state) ? $state : [$state];
-
-        // If the array contains models instead of IDs
-        if (isset($ids[0]) && $ids[0] instanceof File) {
-            return collect($ids);
-        }
-
-        // Ensure we only have numeric IDs
-        $ids = array_filter($ids, fn ($id) => is_numeric($id));
+                return is_int($value) || is_string($value) ? $value : null;
+            })
+            ->filter(fn (mixed $identifier): bool => is_int($identifier) || (is_string($identifier) && $identifier !== ''))
+            ->values()
+            ->all();
 
         if (empty($ids)) {
             return collect();
         }
 
-        /** @var MediaManagerPlugin $plugin */
-        $plugin = filament('media-manager');
-        $fileModel = $plugin->getFileModel();
-
-        return $fileModel::whereIn('id', $ids)
-            ->get()
-            ->sortBy(fn ($file) => array_search((string) $file->id, array_map('strval', $ids)));
+        return $plugin->resolveFiles($ids);
     }
 
     public function getFileRecord(): ?Model

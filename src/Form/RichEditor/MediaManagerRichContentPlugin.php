@@ -11,16 +11,16 @@ use Filament\Forms\Components\RichEditor\Plugins\Contracts\HasFileAttachmentProv
 use Filament\Forms\Components\RichEditor\Plugins\Contracts\HasToolbarButtons;
 use Filament\Forms\Components\RichEditor\Plugins\Contracts\RichContentPlugin;
 use Filament\Forms\Components\RichEditor\RichEditorTool;
+use Filament\Notifications\Notification;
 use Filament\Schemas\Components\Livewire;
 use Filament\Support\Enums\Width;
 use Filament\Support\Icons\Heroicon;
 use Illuminate\Support\Facades\Log;
+use Slimani\MediaManager\Exceptions\UnresolvableMediaSelection;
 use Slimani\MediaManager\Form\RichEditor\FileAttachmentProviders\MediaManagerFileAttachmentProvider;
 use Slimani\MediaManager\Form\RichEditor\Nodes\MediaFileNode;
 use Slimani\MediaManager\Form\RichEditor\Nodes\MediaImageNode;
-use Slimani\MediaManager\Livewire\MediaBrowser;
 use Slimani\MediaManager\MediaManagerPlugin;
-use Slimani\MediaManager\Models\File;
 
 class MediaManagerRichContentPlugin implements HasFileAttachmentProvider, HasToolbarButtons, RichContentPlugin
 {
@@ -79,6 +79,8 @@ class MediaManagerRichContentPlugin implements HasFileAttachmentProvider, HasToo
                 ->modalWidth(Width::SixExtraLarge)
                 ->modalSubmitActionLabel(__('media-manager::media-manager.actions.insert'))
                 ->schema(function (RichEditor $component, Action $action): array {
+                    /** @var MediaManagerPlugin $plugin */
+                    $plugin = filament('media-manager');
                     $pickerId = $component->getStatePath();
                     // Identify the correct state path inside the action modal
                     $actionIndex = $action->getNestingIndex() ?? array_key_last($action->getLivewire()->mountedActions);
@@ -92,14 +94,16 @@ class MediaManagerRichContentPlugin implements HasFileAttachmentProvider, HasToo
                     $items = array_map(fn ($id) => "file-{$id}", array_filter(explode(',', $selectedIds)));
 
                     return [
-                        Livewire::make(MediaBrowser::class, [
+                        Livewire::make($plugin->getMediaBrowser(), [
                             'isPicker' => true,
                             'pickerId' => $pickerId,
                             'statePath' => $statePath,
                             'multiple' => true,
                             'selectedItems' => $items,
                             'acceptedFileTypes' => $this->getAcceptedFileTypes(),
-                            'currentFolderId' => $currentFolderId ? (int) $currentFolderId : null,
+                            'currentFolderId' => (is_int($currentFolderId) || is_string($currentFolderId)) && $currentFolderId !== ''
+                                ? $currentFolderId
+                                : null,
                         ])->key("media-browser-{$pickerId}-{$actionIndex}"),
                         Hidden::make('selected_ids')
                             ->extraAttributes(fn ($component) => [
@@ -120,8 +124,16 @@ class MediaManagerRichContentPlugin implements HasFileAttachmentProvider, HasToo
 
                     /** @var MediaManagerPlugin $plugin */
                     $plugin = filament('media-manager');
-                    $fileModel = $plugin->getFileModel();
-                    $files = $fileModel::findMany($ids);
+                    try {
+                        $files = $plugin->resolveFilesOrFail($ids);
+                    } catch (UnresolvableMediaSelection) {
+                        Notification::make()
+                            ->danger()
+                            ->title(__('media-manager::media-manager.messages.selection_unavailable'))
+                            ->send();
+
+                        return;
+                    }
                     $commands = [];
 
                     $acceptedTypes = $this->getAcceptedFileTypes();
@@ -139,12 +151,17 @@ class MediaManagerRichContentPlugin implements HasFileAttachmentProvider, HasToo
                             }
 
                             if (! $isAccepted) {
-                                continue;
+                                Notification::make()
+                                    ->danger()
+                                    ->title(__('media-manager::media-manager.messages.selection_unavailable'))
+                                    ->send();
+
+                                return;
                             }
                         }
 
                         Log::info('Media Manager Rich Editor Inserting File', [
-                            'id' => $file->id,
+                            'id' => $file->getKey(),
                             'mime_type' => $file->mime_type,
                         ]);
 
@@ -154,7 +171,12 @@ class MediaManagerRichContentPlugin implements HasFileAttachmentProvider, HasToo
                             $url = $file->getUrl();
 
                             if (! $url) {
-                                continue;
+                                Notification::make()
+                                    ->danger()
+                                    ->title(__('media-manager::media-manager.messages.selection_unavailable'))
+                                    ->send();
+
+                                return;
                             }
 
                             $commands[] = EditorCommand::make(
@@ -166,7 +188,7 @@ class MediaManagerRichContentPlugin implements HasFileAttachmentProvider, HasToo
                                             'src' => $url,
                                             'alt' => $file->alt_text ?? $file->name,
                                             'title' => $file->caption ?? $file->name,
-                                            'id' => $file->id,
+                                            'id' => $file->getKey(),
                                         ],
                                     ],
                                 ],
@@ -179,7 +201,7 @@ class MediaManagerRichContentPlugin implements HasFileAttachmentProvider, HasToo
                                     [
                                         'type' => 'mediaFile',
                                         'attrs' => [
-                                            'id' => $file->id,
+                                            'id' => $file->getKey(),
                                             'name' => $file->name,
                                             'extension' => $file->extension,
                                             'size' => $file->size,

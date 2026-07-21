@@ -11,9 +11,9 @@ use Illuminate\Support\Facades\DB;
 use Slimani\MediaManager\MediaManagerPlugin;
 
 /**
- * @property int $id
+ * @property int|string $id
  * @property string $name
- * @property int|null $parent_id
+ * @property int|string|null $parent_id
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  */
@@ -65,20 +65,21 @@ class Folder extends Model
     public function getAllDescendantIds(): array
     {
         $folderTable = $this->getTable();
+        $folderKey = $this->getKeyName();
 
         $query = "
             WITH RECURSIVE FolderHierarchy AS (
-                SELECT id, parent_id FROM {$folderTable} WHERE id = ?
+                SELECT {$folderKey} AS model_key, parent_id FROM {$folderTable} WHERE {$folderKey} = ?
                 UNION ALL
-                SELECT f.id, f.parent_id FROM {$folderTable} f
-                INNER JOIN FolderHierarchy fh ON fh.id = f.parent_id
+                SELECT f.{$folderKey} AS model_key, f.parent_id FROM {$folderTable} f
+                INNER JOIN FolderHierarchy fh ON fh.model_key = f.parent_id
             )
-            SELECT id FROM FolderHierarchy WHERE id != ?
+            SELECT model_key FROM FolderHierarchy WHERE model_key != ?
         ";
 
-        $results = DB::select($query, [$this->id, $this->id]);
+        $results = DB::select($query, [$this->getKey(), $this->getKey()]);
 
-        return array_column($results, 'id');
+        return array_column($results, 'model_key');
     }
 
     /**
@@ -87,26 +88,28 @@ class Folder extends Model
     public function getRecursiveStats(): array
     {
         $folderTable = $this->getTable();
+        $folderKey = $this->getKeyName();
         /** @var MediaManagerPlugin $plugin */
         $plugin = filament('media-manager');
         $fileTable = (new ($plugin->getFileModel()))->getTable();
+        $fileKey = (new ($plugin->getFileModel()))->getKeyName();
 
         $query = "
             WITH RECURSIVE FolderHierarchy AS (
-                SELECT id FROM {$folderTable} WHERE id = ?
+                SELECT {$folderKey} AS model_key FROM {$folderTable} WHERE {$folderKey} = ?
                 UNION ALL
-                SELECT f.id FROM {$folderTable} f
-                INNER JOIN FolderHierarchy fh ON fh.id = f.parent_id
+                SELECT f.{$folderKey} AS model_key FROM {$folderTable} f
+                INNER JOIN FolderHierarchy fh ON fh.model_key = f.parent_id
             )
             SELECT 
-                COUNT(DISTINCT {$fileTable}.id) as files_count,
+                COUNT(DISTINCT {$fileTable}.{$fileKey}) as files_count,
                 SUM({$fileTable}.size) as total_size,
-                (SELECT COUNT(*) FROM FolderHierarchy WHERE id != ?) as folders_count
+                (SELECT COUNT(*) FROM FolderHierarchy WHERE model_key != ?) as folders_count
             FROM FolderHierarchy
-            LEFT JOIN {$fileTable} ON {$fileTable}.folder_id = FolderHierarchy.id
+            LEFT JOIN {$fileTable} ON {$fileTable}.folder_id = FolderHierarchy.model_key
         ";
 
-        $result = DB::selectOne($query, [$this->id, $this->id]);
+        $result = DB::selectOne($query, [$this->getKey(), $this->getKey()]);
 
         return [
             'files_count' => (int) ($result->files_count ?? 0),

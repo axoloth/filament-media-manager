@@ -4,7 +4,7 @@
 
     /** @var \Slimani\MediaManager\Models\File|\Slimani\MediaManager\Models\Folder $item */
     $item = $item ?? $get('item');
-    $isSelected = collect($this->selectedItems ?? [])->contains($item instanceof Folder ? "folder-{$item->id}" : "file-{$item->id}");
+    $isSelected = collect($this->selectedItems ?? [])->contains(($item instanceof Folder ? 'folder-' : 'file-') . $item->getKey());
     $isFolder = $item instanceof Folder;
 @endphp
 
@@ -24,7 +24,7 @@
             this.isLongPress = false;
             this.longPressTimeout = setTimeout(() => {
                 this.isLongPress = true;
-                $wire.toggleSelection('{{ $isFolder ? "folder-" : "file-" }}{{ $item->id }}');
+                $wire.toggleSelection(@js(($isFolder ? 'folder-' : 'file-') . $item->getKey()));
                 if ('vibrate' in navigator) navigator.vibrate(50);
             }, 500);
         },
@@ -35,11 +35,11 @@
             if (this.isLongPress) return;
 
             @if($isFolder)
-                $wire.setCurrentFolder({{ $item->id }})
+                $wire.setCurrentFolder(@js($item->getKey()))
             @else
                 if (!{{ $isAccepted ? 'true' : 'false' }}) return;
 
-                $wire.selectFile({{ $item->id }});
+                $wire.selectFile(@js($item->getKey()));
                 if (!$wire.isPicker) {
                     $wire.showDetails = true;
                 }
@@ -100,7 +100,7 @@
             <button
                 type="button"
                 @if(!$isAccepted) disabled @endif
-                x-on:click.stop="$wire.toggleSelection('{{ $isFolder ? "folder-" : "file-" }}{{ $item->id }}')"
+                x-on:click.stop="$wire.toggleSelection(@js(($isFolder ? 'folder-' : 'file-') . $item->getKey()))"
                 class="fi-media-item-selection-button"
             >
                 <x-heroicon-m-check class="w-4 h-4" />

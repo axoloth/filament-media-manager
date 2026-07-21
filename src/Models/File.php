@@ -16,9 +16,9 @@ use Spatie\MediaLibrary\InteractsWithMedia;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
 
 /**
- * @property int $id
+ * @property int|string $id
  * @property int|null $uploaded_by_user_id
- * @property int|null $folder_id
+ * @property int|string|null $folder_id
  * @property string $name
  * @property string|null $caption
  * @property string|null $alt_text

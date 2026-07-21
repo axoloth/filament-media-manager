@@ -21,7 +21,7 @@ class MediaUploadService
         $fileModelClass = $plugin->getFileModel();
         /** @var Folder|null $folder */
         $fileModel = $fileModelClass::create([
-            'folder_id' => $folder?->id,
+            'folder_id' => $folder?->getKey(),
             'uploaded_by_user_id' => $userId,
             'name' => $metadata['name'] ?? $file->getClientOriginalName(),
             'caption' => $metadata['caption'] ?? $file->getClientOriginalName(),

@@ -28,8 +28,10 @@ class TestMediaPickerRelationshipForm extends Component implements HasForms
         return $schema
             ->model($this->user)
             ->schema([
-                MediaPicker::make('avatar_id'),
+                MediaPicker::make('avatar_id')
+                    ->relationship('avatar'),
                 MediaPicker::make('documents')
+                    ->relationship('documents')
                     ->multiple(),
             ])
             ->statePath('data');

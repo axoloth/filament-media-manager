@@ -2,7 +2,7 @@
     <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
         {{-- Folders --}}
         @foreach ($folders as $folder)
-            <a href="{{ \Slimani\MediaManager\Pages\MediaManager::getFolderUrl($folder->id) }}" wire:navigate
+            <a href="{{ \Slimani\MediaManager\Pages\MediaManager::getFolderUrl($folder->getKey()) }}" wire:navigate
                class="group relative cursor-pointer bg-white dark:bg-gray-800 border border-gray-200 dark:border-white/10 hover:border-primary-500 rounded-xl overflow-hidden shadow-sm transition-all">
                 <div
                     class="aspect-square bg-gray-100 dark:bg-gray-900 w-full overflow-hidden flex items-center justify-center relative">
@@ -22,8 +22,8 @@
 
         {{-- Files --}}
         @foreach ($mediaFiles as $file)
-            <div wire:click="selectFile({{ $file->id }})"
-                 class="group relative cursor-pointer bg-white dark:bg-gray-800 border {{ $selectedFileId === $file->id ? 'border-primary-500 ring-2 ring-primary-500/20' : 'border-gray-200 dark:border-white/10 hover:border-primary-500' }} rounded-xl overflow-hidden shadow-sm transition-all">
+            <div wire:click="selectFile(@js($file->getKey()))"
+                 class="group relative cursor-pointer bg-white dark:bg-gray-800 border {{ (string) $selectedFileId === (string) $file->getKey() ? 'border-primary-500 ring-2 ring-primary-500/20' : 'border-gray-200 dark:border-white/10 hover:border-primary-500' }} rounded-xl overflow-hidden shadow-sm transition-all">
                 <div
                     class="aspect-square bg-gray-100 dark:bg-gray-900 w-full overflow-hidden flex items-center justify-center relative">
                     @if ($file->getUrl('thumb'))
@@ -33,7 +33,7 @@
                         <x-heroicon-o-document class="w-10 h-10 text-gray-400" />
                     @endif
                 </div>
-                <div class="p-3 {{ $selectedFileId === $file->id ? 'bg-primary-50 dark:bg-primary-900/10' : '' }}">
+                <div class="p-3 {{ (string) $selectedFileId === (string) $file->getKey() ? 'bg-primary-50 dark:bg-primary-900/10' : '' }}">
                     <p class="text-sm font-medium text-gray-700 dark:text-gray-200 truncate group-hover:text-primary-600"
                        title="{{ $file->name }}">
                         {{ $file->name }}</p>

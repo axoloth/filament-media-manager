@@ -81,6 +81,8 @@ return [
         'please_select_at_least_one_file' => 'Veuillez sélectionner au moins un fichier',
         'items_deleted_successfully' => 'Éléments supprimés avec succès',
         'items_moved_successfully' => 'Éléments déplacés avec succès',
+        'selection_unavailable' => 'Un ou plusieurs médias sélectionnés ne sont pas disponibles.',
+        'invalid_move' => 'Un dossier ne peut pas être déplacé dans lui-même ou dans un de ses descendants.',
         'up_to_date' => 'à jour ✅',
         'root' => 'Racine',
         'current_version' => 'Version actuelle :version',

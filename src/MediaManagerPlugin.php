@@ -7,6 +7,17 @@ use Filament\Contracts\Plugin;
 use Filament\Panel;
 use Filament\Support\Concerns\EvaluatesClosures;
 use Illuminate\Contracts\View\View;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
+use Illuminate\Database\Eloquent\Model;
+use Slimani\MediaManager\Exceptions\InvalidFileModelClass;
+use Slimani\MediaManager\Exceptions\InvalidFolderModelClass;
+use Slimani\MediaManager\Exceptions\InvalidMediaBrowserClass;
+use Slimani\MediaManager\Exceptions\InvalidMediaQueryScope;
+use Slimani\MediaManager\Exceptions\InvalidResolvedFileModel;
+use Slimani\MediaManager\Exceptions\InvalidResolvedFolderModel;
+use Slimani\MediaManager\Exceptions\UnresolvableMediaSelection;
+use Slimani\MediaManager\Livewire\MediaBrowser;
 use Slimani\MediaManager\Models\File;
 use Slimani\MediaManager\Models\Folder;
 use Slimani\MediaManager\Models\MediaAttachment;
@@ -26,6 +37,16 @@ class MediaManagerPlugin implements Plugin
     protected string|Closure $tagModel = Tag::class;
 
     protected string|Closure $attachmentModel = MediaAttachment::class;
+
+    protected string|Closure $mediaBrowser = MediaBrowser::class;
+
+    protected ?Closure $fileResolver = null;
+
+    protected ?Closure $folderResolver = null;
+
+    protected ?Closure $fileQueryScope = null;
+
+    protected ?Closure $folderQueryScope = null;
 
     protected string|Closure|null $disk = null;
 
@@ -97,7 +118,13 @@ class MediaManagerPlugin implements Plugin
 
     public function getFileModel(): string
     {
-        return (string) $this->evaluate($this->fileModel);
+        $model = $this->evaluate($this->fileModel);
+
+        if (! is_string($model) || ! class_exists($model) || ($model !== File::class && ! is_subclass_of($model, File::class))) {
+            throw new InvalidFileModelClass('The configured file model must be a valid class extending '.File::class.'.');
+        }
+
+        return $model;
     }
 
     public function folderModel(string|Closure $model): static
@@ -109,7 +136,13 @@ class MediaManagerPlugin implements Plugin
 
     public function getFolderModel(): string
     {
-        return (string) $this->evaluate($this->folderModel);
+        $model = $this->evaluate($this->folderModel);
+
+        if (! is_string($model) || ! class_exists($model) || ($model !== Folder::class && ! is_subclass_of($model, Folder::class))) {
+            throw new InvalidFolderModelClass('The configured folder model must be a valid class extending '.Folder::class.'.');
+        }
+
+        return $model;
     }
 
     public function tagModel(string|Closure $model): static
@@ -134,6 +167,315 @@ class MediaManagerPlugin implements Plugin
     public function getAttachmentModel(): string
     {
         return (string) $this->evaluate($this->attachmentModel);
+    }
+
+    /**
+     * Configure the Livewire component class used to browse media.
+     */
+    public function mediaBrowser(string|Closure $mediaBrowser): static
+    {
+        $this->mediaBrowser = $mediaBrowser;
+
+        return $this;
+    }
+
+    /**
+     * Resolve and validate the configured media browser class.
+     */
+    public function getMediaBrowser(): string
+    {
+        $mediaBrowser = $this->evaluate($this->mediaBrowser);
+
+        if (! is_string($mediaBrowser) || ! class_exists($mediaBrowser) || ($mediaBrowser !== MediaBrowser::class && ! is_subclass_of($mediaBrowser, MediaBrowser::class))) {
+            throw new InvalidMediaBrowserClass('The configured media browser must be a valid class extending '.MediaBrowser::class.'.');
+        }
+
+        return $mediaBrowser;
+    }
+
+    /**
+     * Configure the callback used to resolve file identifiers.
+     */
+    public function resolveFileUsing(?Closure $callback): static
+    {
+        $this->fileResolver = $callback;
+
+        return $this;
+    }
+
+    public function scopeFileQueryUsing(?Closure $callback): static
+    {
+        $this->fileQueryScope = $callback;
+
+        return $this;
+    }
+
+    public function scopeFileQuery(Builder $query): Builder
+    {
+        return $this->applyQueryScope($query, $this->fileQueryScope, $this->getFileModel(), 'file');
+    }
+
+    public function hasCustomFileQueryScope(): bool
+    {
+        return $this->fileQueryScope !== null;
+    }
+
+    /**
+     * Resolve a file identifier through the configured resolver or default model query.
+     */
+    public function resolveFile(int|string $identifier): ?File
+    {
+        $modelClass = $this->getFileModel();
+        $file = $this->fileResolver
+            ? ($this->fileResolver)($modelClass, $identifier)
+            : $this->scopeFileQuery($modelClass::query())->find($identifier);
+
+        if ($file !== null && (! $file instanceof File || ! $file instanceof $modelClass)) {
+            throw new InvalidResolvedFileModel("The file resolver must return an instance of {$modelClass} or null.");
+        }
+
+        if ($file !== null && $this->fileResolver && $this->hasCustomFileQueryScope() && ! $this->scopeFileQuery($modelClass::query())->whereKey($file->getKey())->exists()) {
+            return null;
+        }
+
+        return $file;
+    }
+
+    /**
+     * Configure the callback used to resolve folder identifiers.
+     */
+    public function resolveFolderUsing(?Closure $callback): static
+    {
+        $this->folderResolver = $callback;
+
+        return $this;
+    }
+
+    public function scopeFolderQueryUsing(?Closure $callback): static
+    {
+        $this->folderQueryScope = $callback;
+
+        return $this;
+    }
+
+    public function scopeFolderQuery(Builder $query): Builder
+    {
+        return $this->applyQueryScope($query, $this->folderQueryScope, $this->getFolderModel(), 'folder');
+    }
+
+    public function hasCustomFolderQueryScope(): bool
+    {
+        return $this->folderQueryScope !== null;
+    }
+
+    /**
+     * Resolve a folder identifier through the configured resolver or default model query.
+     */
+    public function resolveFolder(int|string $identifier): ?Folder
+    {
+        $modelClass = $this->getFolderModel();
+        $folder = $this->folderResolver
+            ? ($this->folderResolver)($modelClass, $identifier)
+            : $this->scopeFolderQuery($modelClass::query())->find($identifier);
+
+        if ($folder !== null && (! $folder instanceof Folder || ! $folder instanceof $modelClass)) {
+            throw new InvalidResolvedFolderModel("The folder resolver must return an instance of {$modelClass} or null.");
+        }
+
+        if ($folder !== null && $this->folderResolver && $this->hasCustomFolderQueryScope() && ! $this->scopeFolderQuery($modelClass::query())->whereKey($folder->getKey())->exists()) {
+            return null;
+        }
+
+        return $folder;
+    }
+
+    /**
+     * Resolve every unique file identifier without permitting a partial selection.
+     *
+     * @return EloquentCollection<int, File>
+     */
+    public function resolveFilesOrFail(array $identifiers): EloquentCollection
+    {
+        $identifiers = $this->normalizeIdentifiers($identifiers);
+
+        if ($this->fileResolver === null) {
+            $modelClass = $this->getFileModel();
+            $filesByKey = $this->scopeFileQuery($modelClass::query())
+                ->whereKey($identifiers)
+                ->get()
+                ->keyBy(fn (Model $file): string => (string) $file->getKey());
+
+            if ($filesByKey->count() !== count($identifiers)) {
+                throw new UnresolvableMediaSelection('One or more selected media files are unavailable.');
+            }
+
+            $orderedFiles = [];
+
+            foreach ($identifiers as $identifier) {
+                $file = $filesByKey->get((string) $identifier);
+
+                if (! $file instanceof File) {
+                    throw new UnresolvableMediaSelection('One or more selected media files are unavailable.');
+                }
+
+                $orderedFiles[] = $file;
+            }
+
+            return new EloquentCollection($orderedFiles);
+        }
+
+        $files = [];
+
+        foreach ($identifiers as $identifier) {
+            $file = $this->resolveFile($identifier);
+
+            if (! $file) {
+                throw new UnresolvableMediaSelection('One or more selected media files are unavailable.');
+            }
+
+            $files[] = $file;
+        }
+
+        return new EloquentCollection($files);
+    }
+
+    /**
+     * Resolve every existing file while tolerating unavailable identifiers.
+     *
+     * @return EloquentCollection<int, File>
+     */
+    public function resolveFiles(array $identifiers): EloquentCollection
+    {
+        $identifiers = $this->normalizeIdentifiers($identifiers);
+
+        if ($this->fileResolver === null) {
+            $modelClass = $this->getFileModel();
+            $filesByKey = $this->scopeFileQuery($modelClass::query())
+                ->whereKey($identifiers)
+                ->get()
+                ->keyBy(fn (Model $file): string => (string) $file->getKey());
+
+            $orderedFiles = [];
+
+            foreach ($identifiers as $identifier) {
+                $file = $filesByKey->get((string) $identifier);
+
+                if ($file instanceof File) {
+                    $orderedFiles[] = $file;
+                }
+            }
+
+            return new EloquentCollection($orderedFiles);
+        }
+
+        $files = [];
+
+        foreach ($identifiers as $identifier) {
+            if ($file = $this->resolveFile($identifier)) {
+                $files[] = $file;
+            }
+        }
+
+        return new EloquentCollection($files);
+    }
+
+    /**
+     * Resolve every unique folder identifier without permitting a partial selection.
+     *
+     * @return EloquentCollection<int, Folder>
+     */
+    public function resolveFoldersOrFail(array $identifiers): EloquentCollection
+    {
+        $identifiers = $this->normalizeIdentifiers($identifiers);
+
+        if ($this->folderResolver === null) {
+            $modelClass = $this->getFolderModel();
+            $foldersByKey = $this->scopeFolderQuery($modelClass::query())
+                ->whereKey($identifiers)
+                ->get()
+                ->keyBy(fn (Model $folder): string => (string) $folder->getKey());
+
+            if ($foldersByKey->count() !== count($identifiers)) {
+                throw new UnresolvableMediaSelection('One or more selected media folders are unavailable.');
+            }
+
+            $orderedFolders = [];
+
+            foreach ($identifiers as $identifier) {
+                $folder = $foldersByKey->get((string) $identifier);
+
+                if (! $folder instanceof Folder) {
+                    throw new UnresolvableMediaSelection('One or more selected media folders are unavailable.');
+                }
+
+                $orderedFolders[] = $folder;
+            }
+
+            return new EloquentCollection($orderedFolders);
+        }
+
+        $folders = [];
+
+        foreach ($identifiers as $identifier) {
+            $folder = $this->resolveFolder($identifier);
+
+            if (! $folder) {
+                throw new UnresolvableMediaSelection('One or more selected media folders are unavailable.');
+            }
+
+            $folders[] = $folder;
+        }
+
+        return new EloquentCollection($folders);
+    }
+
+    protected function applyQueryScope(Builder $query, ?Closure $scope, string $modelClass, string $type): Builder
+    {
+        if ($scope === null) {
+            return $query;
+        }
+
+        $scopedQuery = $scope($query, $modelClass);
+
+        if (! $scopedQuery instanceof Builder || ! $scopedQuery->getModel() instanceof $modelClass) {
+            throw new InvalidMediaQueryScope("The {$type} query scope must return an Eloquent builder for {$modelClass}.");
+        }
+
+        return $scopedQuery;
+    }
+
+    /**
+     * Normalize scalar identifiers and remove duplicates while preserving their order.
+     *
+     * @return array<int, int|string>
+     */
+    protected function normalizeIdentifiers(array $identifiers): array
+    {
+        $normalized = [];
+        $seen = [];
+
+        foreach ($identifiers as $identifier) {
+            if (! is_int($identifier) && ! is_string($identifier)) {
+                throw new UnresolvableMediaSelection('One or more selected media files are unavailable.');
+            }
+
+            $identifier = is_string($identifier) ? trim($identifier) : $identifier;
+
+            if ($identifier === '') {
+                throw new UnresolvableMediaSelection('One or more selected media files are unavailable.');
+            }
+
+            $key = (string) $identifier;
+
+            if (array_key_exists($key, $seen)) {
+                continue;
+            }
+
+            $seen[$key] = true;
+            $normalized[] = $identifier;
+        }
+
+        return $normalized;
     }
 
     public function disk(string|Closure $disk): static

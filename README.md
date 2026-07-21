@@ -344,7 +344,45 @@ MediaManagerPlugin::make()
     ->attachmentModel(CustomMediaAttachment::class)
 ```
 
-> **Note**: Your custom models should typically extend the base models provided by the package to ensure all core functionality remains intact.
+> **Note**: Custom file and folder models must extend `Slimani\MediaManager\Models\File` and `Slimani\MediaManager\Models\Folder` respectively. The package validates these contracts when resolving the configured classes.
+
+#### Custom Browser and Identifier Resolution
+
+The browser component, collection query scopes, and identifier resolvers can be customized independently. Query scopes limit which records are loaded for lists, searches, counts, trees, and other grouped reads. Identifier resolvers validate a precise key received from a picker, Livewire action, Infolist, or Rich Editor node. Applications must apply their authorization boundary in both mechanisms: scopes prevent bulk reads, while resolvers protect client-supplied identifiers.
+
+```php
+use App\Livewire\CustomMediaBrowser;
+use App\Support\CurrentWorkspace;
+use Illuminate\Database\Eloquent\Builder;
+use Slimani\MediaManager\MediaManagerPlugin;
+
+MediaManagerPlugin::make()
+    ->mediaBrowser(CustomMediaBrowser::class)
+    ->scopeFileQueryUsing(
+        fn (Builder $query): Builder => $query
+            ->where('workspace_id', app(CurrentWorkspace::class)->id())
+    )
+    ->scopeFolderQueryUsing(
+        fn (Builder $query): Builder => $query
+            ->where('workspace_id', app(CurrentWorkspace::class)->id())
+    )
+    ->resolveFileUsing(
+        fn (string $modelClass, int|string $id) => $modelClass::query()
+            ->where('workspace_id', app(CurrentWorkspace::class)->id())
+            ->find($id)
+    )
+    ->resolveFolderUsing(
+        fn (string $modelClass, int|string $id) => $modelClass::query()
+            ->where('workspace_id', app(CurrentWorkspace::class)->id())
+            ->find($id)
+    );
+```
+
+`CustomMediaBrowser` must extend `Slimani\MediaManager\Livewire\MediaBrowser`. Without callbacks, query builders are returned unchanged and identifiers use the configured models' normal lookup behavior.
+
+The historical global Livewire alias `media-browser` always points to the package's default browser. Internal views render the browser class configured on the current panel directly, so separate panels may each use a different subclass without overwriting the global alias. Code that invokes the alias directly therefore continues to receive the default browser.
+
+Grouped deletion validates the complete folder and file graph before the first mutation and performs database writes in a SQL transaction. Storage deletion is not transactional: if storage removal succeeds and a later database operation fails, the SQL rollback cannot restore the physical file. Consuming applications should keep storage failure handling appropriate to their infrastructure.
 
 #### Video Thumbnails
 

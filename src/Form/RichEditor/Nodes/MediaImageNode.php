@@ -30,11 +30,15 @@ class MediaImageNode extends FilamentImageExtension
         if (filled($node->attrs->id ?? null)) {
             /** @var MediaManagerPlugin $plugin */
             $plugin = filament('media-manager');
-            $fileModel = $plugin->getFileModel();
-            $file = $fileModel::find($node->attrs->id);
+            $identifier = $node->attrs->id;
+            $file = is_int($identifier) || is_string($identifier) ? $plugin->resolveFile($identifier) : null;
 
-            if ($file) {
-                $HTMLAttributes['src'] = $file->getUrl();
+            $url = $file?->getUrl();
+
+            if ($url) {
+                $HTMLAttributes['src'] = $url;
+            } else {
+                unset($HTMLAttributes['src']);
             }
         }
 

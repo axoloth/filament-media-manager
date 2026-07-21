@@ -24,6 +24,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Livewire\Attributes\On;
+use Slimani\MediaManager\Exceptions\UnresolvableMediaSelection;
 use Slimani\MediaManager\MediaManagerPlugin;
 
 class MediaManager extends Page implements HasActions, HasForms
@@ -170,7 +171,30 @@ class MediaManager extends Page implements HasActions, HasForms
                         ];
 
                         if (! empty($this->selectedFileIds)) {
-                            $params['--ids'] = implode(',', $this->selectedFileIds);
+                            try {
+                                $files = $plugin->resolveFilesOrFail($this->selectedFileIds);
+                            } catch (UnresolvableMediaSelection) {
+                                Notification::make()
+                                    ->danger()
+                                    ->title(__('media-manager::media-manager.messages.selection_unavailable'))
+                                    ->send();
+
+                                return;
+                            }
+
+                            $params['--ids'] = implode(',', $files->modelKeys());
+                        } elseif ($plugin->hasCustomFileQueryScope()) {
+                            $fileModel = $plugin->getFileModel();
+                            $ids = $plugin->scopeFileQuery($fileModel::query())
+                                ->pluck((new $fileModel)->getKeyName())
+                                ->all();
+
+                            // Never let an empty scoped result fall through to a global regeneration.
+                            if ($ids === []) {
+                                return;
+                            }
+
+                            $params['--ids'] = implode(',', $ids);
                         }
 
                         if (! empty($data['conversions'])) {

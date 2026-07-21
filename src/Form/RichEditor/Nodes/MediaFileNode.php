@@ -58,15 +58,27 @@ class MediaFileNode extends Node
     {
         /** @var MediaManagerPlugin $plugin */
         $plugin = filament('media-manager');
-        $fileModel = $plugin->getFileModel();
-        $file = $fileModel::find($node->attrs->id);
-        $url = $file?->getUrl() ?? '#';
+        $identifier = $node->attrs->id;
+        $file = is_int($identifier) || is_string($identifier) ? $plugin->resolveFile($identifier) : null;
+
+        if (! $file) {
+            return [
+                'div',
+                HTML::mergeAttributes($HTMLAttributes, [
+                    'data-type' => self::$name,
+                    'class' => 'media-file-node-container',
+                ]),
+                0,
+            ];
+        }
+
+        $url = $file->getUrl() ?? '#';
 
         $html = View::make('media-manager::rich-editor.nodes.media-file', [
-            'id' => $node->attrs->id,
-            'name' => $node->attrs->name,
-            'extension' => $node->attrs->extension,
-            'size' => $node->attrs->size,
+            'id' => $file->getKey(),
+            'name' => $file->name,
+            'extension' => $file->extension,
+            'size' => $file->size,
             'url' => $url,
         ])->render();
 

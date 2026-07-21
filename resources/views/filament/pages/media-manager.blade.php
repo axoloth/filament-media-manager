@@ -1,3 +1,3 @@
 <x-filament-panels::page>
-    @livewire('media-browser', ['isPicker' => false])
+    @livewire(filament('media-manager')->getMediaBrowser(), ['isPicker' => false])
 </x-filament-panels::page>

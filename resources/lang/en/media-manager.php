@@ -81,6 +81,8 @@ return [
         'please_select_at_least_one_file' => 'Please select at least one file',
         'items_deleted_successfully' => 'Items deleted successfully',
         'items_moved_successfully' => 'Items moved successfully',
+        'selection_unavailable' => 'One or more selected media items are unavailable.',
+        'invalid_move' => 'A folder cannot be moved into itself or one of its descendants.',
         'up_to_date' => 'up to date ✅',
         'root' => 'Root',
         'current_version' => 'Current version :version',
